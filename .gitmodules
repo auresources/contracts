@@ -1,0 +1,18 @@
+[submodule "solmate"]
+	path = solmate
+	url = https://github.com/transmissions11/solmate
+[submodule "node_modules/@uniswap/permit2"]
+	path = node_modules/@uniswap/permit2
+	url = https://github.com/Uniswap/permit2
+[submodule "permit2"]
+	path = permit2
+	url = https://github.com/Uniswap/permit2
+[submodule "contracts/SaleStrategy/Converter/universalrouter/permit2"]
+	path = contracts/SaleStrategy/Converter/universalrouter/permit2
+	url = https://github.com/Uniswap/permit2
+[submodule "contracts/SaleStrategy/Converter/permit2"]
+	path = contracts/SaleStrategy/Converter/permit2
+	url = https://github.com/Uniswap/permit2
+[submodule "lib/forge-std"]
+	path = lib/forge-std
+	url = https://github.com/foundry-rs/forge-std

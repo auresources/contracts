@@ -1,0 +1,279 @@
+//SPDX-License-Identifier: MPL-2.0
+pragma solidity ^0.8.22;
+import "@openzeppelin/contracts/utils/Strings.sol";
+import "../../common/modules/AccessControlModule.sol";
+import "../../interfaces/IAuUSD.sol";
+import "../../interfaces/IFutureToken.sol";
+import "../../interfaces/ICollateralBeacon.sol";
+import "../../interfaces/IPOLR.sol";
+
+contract Vault is AccessControlModule {
+    using Strings for uint256;
+
+    constructor(
+        address _issuedToken,
+        address _owner,
+        address[] memory _colTokens,
+        uint256[] memory _colAmounts,
+        address _collateralBeacon,
+        address _polr
+    ) {
+        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
+        _grantRole(VAULT_OWNER_ROLE, _owner);
+
+        issuedToken = _issuedToken;
+        owner = _owner;
+
+        AuUSD = IAuUSD(_issuedToken);
+        CollateralBeacon = ICollateralBeacon(_collateralBeacon);
+        POLR = IPOLR(_polr);
+
+        for (uint256 i = 0; i < _colTokens.length; i++) {
+            if (CollateralBeacon.getCollateralLTV(_colTokens[i]) == 0) revert();
+
+            collateralAmount[_colTokens[i]] += _colAmounts[i];
+            acceptedCollaterals.push(_colTokens[i]);
+        }
+    }
+
+    // Vault storage
+    IAuUSD public AuUSD;
+    // Pricing
+    AggregatorV3Interface internal commodityDataFeed;
+    address commodityPFAddress;
+    uint256 commodityPFDecimals;
+
+    // MUST BE UPDATEABLE
+    ICollateralBeacon public CollateralBeacon;
+    IPOLR public POLR;
+
+    mapping(address => uint256) public collateralAmount;
+    address[] public acceptedCollaterals;
+
+    address public issuedToken;
+    address public owner;
+    uint256 public principalTotalValue;
+    uint256 public interestTotalValue;
+
+    /* Events */
+    event Borrowed(uint256 borrowValue, uint256 principalTotalValue);
+
+    event Deposited(
+        address indexed collateralToken,
+        uint256 colValue,
+        uint256 collateralTotalAmount
+    );
+
+    event Repaid(
+        address indexed issuedToken,
+        uint256 debtValue,
+        uint256 debtTotalValue
+    );
+
+    event Withdrawn(
+        address indexed collateralToken,
+        uint256 colValue,
+        uint256 collateralTotalAmount
+    );
+
+    function deposit(address _colToken, uint256 _colAmount) public {
+        // Called by anyone
+        // add more collateral to the vault
+        // must have approved the vault to transfer collateral
+        require(
+            CollateralBeacon.getCollateralLTV(_colToken) > 0,
+            "This token is not supported as a collateral"
+        );
+        require(_colAmount > 0, "Collateral amount must be greater than 0");
+
+        IFutureToken CollateralToken = IFutureToken(_colToken);
+
+        CollateralToken.transferFrom(_msgSender(), address(this), _colAmount);
+        collateralAmount[_colToken] += _colAmount;
+
+        emit Deposited(_colToken, _colAmount, collateralAmount[_colToken]);
+    }
+
+    function borrow(uint256 _borrowAmount) public {
+        // Called by the user
+        // receive PRF tokens
+        // calculate the max amount borrowable by calling the beacon
+        // Mint and return AuUSD
+        require(msg.sender == owner, "Only the owner of the vault can borrow");
+        require(
+            _borrowAmount <= getMaxBorrowable(),
+            "You can't borrow this amount"
+        );
+
+        AuUSD.newTokensIssuance(owner, _borrowAmount);
+        principalTotalValue += _borrowAmount;
+
+        emit Borrowed(_borrowAmount, principalTotalValue);
+    }
+
+    function repay(uint256 _issuedTokenAmount) public {
+        // Called by anyone
+        // Must have approved the vault to transfer AuUSD
+        // Calculate the debt value including interest
+        uint256 totalDebt = getTotalDebt();
+        uint256 repaidAmount;
+        uint256 initialRepaidAmount = _issuedTokenAmount;
+
+        if (initialRepaidAmount > totalDebt) initialRepaidAmount = totalDebt;
+
+        // receive AuUSD tokens
+        AuUSD.transferFrom(_msgSender(), address(this), initialRepaidAmount);
+
+        // Burn the AuUSD
+        AuUSD.burnRepaidCollateral(msg.sender, initialRepaidAmount);
+
+        // Cancel the corresponding amount of debt
+        if (interestTotalValue < initialRepaidAmount) {
+            repaidAmount = initialRepaidAmount - interestTotalValue;
+            interestTotalValue = 0;
+            principalTotalValue -= repaidAmount;
+        } else {
+            interestTotalValue - initialRepaidAmount;
+        }
+
+        emit Repaid(issuedToken, initialRepaidAmount, getTotalDebt());
+    }
+
+    function withdraw(address _colToken, uint256 _colAmount) public {
+        require(
+            msg.sender == owner,
+            "Only the owner of the vault can withdraw"
+        );
+        require(_colAmount > 0, "Withdraw amount must be greater than zero");
+        require(
+            collateralAmount[_colToken] >= _colAmount,
+            "Insufficient collateral"
+        );
+
+        uint256 newTotalBorrowable = 0;
+
+        for (uint256 i = 0; i < acceptedCollaterals.length; i++) {
+            address token = acceptedCollaterals[i];
+            uint256 amount = collateralAmount[token];
+            uint256 ltv = CollateralBeacon.getCollateralLTV(token);
+
+            if (token == _colToken) {
+                amount -= _colAmount;
+            }
+
+            newTotalBorrowable += (((amount * ltv) / 1e18) * CollateralBeacon.getCollateralDiscountedPriceInWei(token) / 1e18);
+        }
+
+        require(
+            newTotalBorrowable >= getTotalDebt(),
+            "Not enough collateral available"
+        );
+
+        collateralAmount[_colToken] -= _colAmount;
+        IFutureToken(_colToken).transfer(msg.sender, _colAmount);
+
+        emit Withdrawn(_colToken, _colAmount, getTotalCollateralSupplied());
+    }
+
+    function startDefaultedVaultLiquidation() public {
+        // Called by the liquidator
+        // Calculate the debt value in prf including interest and liquidation fees
+        // put the vault on sale at a slight discount for a fixed period of time
+    }
+
+    function liquidateDefaultedVault() external {
+        require(
+            msg.sender == address(POLR),
+            "This function can only be called by the POLR"
+        );
+        uint256 totalDebt = getTotalDebt();
+        uint256 totalCollateralValue = getTotalCollateralSupplied();
+
+        require(
+            totalDebt > 0 && totalCollateralValue > 0,
+            "Nothing to liquidate"
+        );
+
+        uint256 ratioToTransfer = (totalDebt * 1e18) / totalCollateralValue;
+
+        for (uint256 i = 0; i < acceptedCollaterals.length; i++) {
+            uint256 amount = collateralAmount[acceptedCollaterals[i]];
+            uint256 toTransfer = (amount * ratioToTransfer) / 1e18;
+
+            IERC20(acceptedCollaterals[i]).transfer(address(POLR), toTransfer);
+        }
+
+        // POLR.absorbDefaultedVault(totalDebt);
+
+        // Mark vault as closed (implementation needed)
+    }
+
+    function buyDefaultedVault() public {
+        // Called by anyone
+        // Receive the required amount of AuUSD
+        // Transfer the collateral to the buyer
+        // return the remaining prf to the owner of the vault
+        // Mark the vault as closed
+    }
+
+    function liquidateMatureVault() public {
+        // Called by the the liquidator
+        // Calculate the debt value including interest
+        // Convert the PRF in AurG
+        // Transfer the collateral AurG to the POLR
+        // Call the POLR absorb function to burn the required AuUSD
+        // return the remaining AurG to the owner of the vault
+        // mark the vault as closed
+    }
+
+    function closeMatureVault() public {
+        // Called by the the user
+        // Calculate the debt value including interest
+        // Receive the debt payment in AuUSD
+        // Convert the PRF in AurG
+        // Transfer the AurG to the user
+        // mark the vault as closed
+    }
+
+
+
+    function getTotalCollateralSupplied() public view returns (uint256) {
+        uint256 totalCollateralSupplied;
+        for (uint256 i = 0; i < acceptedCollaterals.length; i++) {
+            totalCollateralSupplied += collateralAmount[acceptedCollaterals[i]];
+        }
+        return totalCollateralSupplied;
+    }
+
+    function getHealthFactor() public view returns (uint256) {
+        return getActiveCollateral() / principalTotalValue;
+    }
+
+    function getTotalDebt() public view returns (uint256) {
+        return principalTotalValue + interestTotalValue;
+    }
+
+    function getMaxBorrowable() public view returns (uint256) {
+        uint256 borrowableAmount;
+        for (uint256 i = 0; i < acceptedCollaterals.length; i++) {
+            borrowableAmount +=
+                (((collateralAmount[acceptedCollaterals[i]] *
+                    CollateralBeacon.getCollateralLTV(acceptedCollaterals[i])) /
+                1e18) * CollateralBeacon.getCollateralDiscountedPriceInWei(acceptedCollaterals[i])) / 1e18
+        }
+
+        return borrowableAmount - getTotalDebt();
+    }
+
+    function getActiveCollateral() public view returns (uint256) {
+        uint256 borrowableAmount;
+        for (uint256 i = 0; i < acceptedCollaterals.length; i++) {
+            borrowableAmount +=
+                (collateralAmount[acceptedCollaterals[i]] *
+                    CollateralBeacon.getCollateralLTV(acceptedCollaterals[i])) /
+                1e18;
+        }
+
+        return borrowableAmount;
+    }
+}

@@ -1,0 +1,64 @@
+# Dependencies
+node_modules/
+
+# Environment variables and secrets
+.env
+.env.*
+*.key
+*.pem
+
+# Internal development files
+internal/
+
+# Build outputs
+coverage
+coverage.json
+typechain
+typechain-types
+out/
+cache/
+artifacts/
+lib/
+
+# Hardhat files
+cache
+
+# Deployment and broadcast data
+broadcast/
+deployments/
+deploy/
+.anvil/
+
+# LayerZero specific files
+.layerzero
+
+# Test & Scripts files
+test/
+OFF/
+script/
+
+# pnpm
+pnpm-error.log
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
+.claude/
+Backend-DLT-V2.code-workspace
+
+# Config files (comment out if you want to share these)
+.eslintignore
+.eslintrc.js
+.nvmrc
+.prettierignore
+.prettierrc.js
+.soliumignore
+.soliumrc.json
+foundry.toml
+layerzero.config.ts.other
+solhint.config.js
+tsconfig.json
+package-lock.json
+hardhat.config.ts
+layerzero.config.ts
